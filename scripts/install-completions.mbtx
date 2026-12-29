@@ -1,0 +1,103 @@
+----
+import {
+  "moonbitlang/core/async",
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/stdio",
+  "moonbitlang/core/env",
+  "moonbitlang/core/path",
+}
+----
+
+///|
+async fn find_repo_root() -> String {
+  let start = match @env.current_dir() {
+    Some(dir) => dir
+    None => "."
+  }
+  let mut current = @path.Path(start).resolve()
+  while true {
+    let manifest = (current / @path.Path("modules/svgdiff/moon.mod")).to_string()
+    let work = (current / @path.Path("moon.work")).to_string()
+    if @fs.exists(manifest) && @fs.exists(work) {
+      return current.to_string()
+    }
+    let parent = current.dirname()
+    if parent == current {
+      fail("Could not locate svgdiff repository root from \{start}")
+    }
+    current = parent
+  }
+  start
+}
+
+///|
+async fn usage_error() -> Unit {
+  @stdio.stderr.text.write(
+    "Usage: install-completions.mbtx <bash|zsh|fish> [--dest DIR]\n",
+  )
+  @env.exit(2)
+}
+
+///|
+fn main {
+  let args = @env.args()
+  if args.length() < 2 {
+    usage_error()
+  }
+  let shell = args[1]
+  let mut dest = ""
+  let mut i = 2
+  while i < args.length() {
+    match args[i] {
+      "--dest" => {
+        if i + 1 >= args.length() {
+          usage_error()
+        }
+        dest = args[i + 1]
+        i += 2
+      }
+      _ => usage_error()
+    }
+  }
+  let root = find_repo_root()
+  let home = @env.get_env_var("HOME").unwrap_or("")
+  let (source_file, default_dest, target_name) = match shell {
+    "bash" =>
+      (
+        "\{root}/completions/svgdiff.bash",
+        "\{home}/.local/share/bash-completion/completions",
+        "svgdiff",
+      )
+    "zsh" => ("\{root}/completions/_svgdiff", "\{home}/.zfunc", "_svgdiff")
+    "fish" =>
+      (
+        "\{root}/completions/svgdiff.fish",
+        "\{home}/.config/fish/completions",
+        "svgdiff.fish",
+      )
+    _ => {
+      usage_error()
+      ("", "", "")
+    }
+  }
+  if dest.is_empty() {
+    dest = default_dest
+  }
+  @fs.mkdir(dest, recursive=true, allow_existing=true)
+  let target_path = "\{dest}/\{target_name}"
+  let data = @fs.read_binary(source_file)
+  @fs.remove(target_path, allow_missing=true)
+  @fs.write_binary(
+    target_path,
+    data[:],
+    create_mode=CreateOrTruncate,
+    permission=0o644,
+  )
+  if !(@async.platform is Windows) {
+    @fs.chmod(target_path, 0o644)
+  }
+  println("Installed \{shell} completion to \{target_path}")
+  if shell == "zsh" {
+    println("Ensure \{dest} is in fpath before running compinit.")
+  }
+}

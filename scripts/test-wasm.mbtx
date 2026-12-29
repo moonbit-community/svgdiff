@@ -1,0 +1,81 @@
+----
+import {
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/env",
+  "moonbitlang/core/path",
+}
+----
+
+///|
+async fn find_repo_root() -> String {
+  let start = match @env.current_dir() {
+    Some(dir) => dir
+    None => "."
+  }
+  let mut current = @path.Path(start).resolve()
+  while true {
+    let manifest = (current / @path.Path("modules/svgdiff/moon.mod")).to_string()
+    let work = (current / @path.Path("moon.work")).to_string()
+    if @fs.exists(manifest) && @fs.exists(work) {
+      return current.to_string()
+    }
+    let parent = current.dirname()
+    if parent == current {
+      fail("Could not locate svgdiff repository root from \{start}")
+    }
+    current = parent
+  }
+  start
+}
+
+///|
+async fn run_checked(cmd : String, args : Array[String], cwd~ : String) -> Unit {
+  let res = @process.run(cmd, args, cwd~, stdout=Inherit, stderr=Inherit)
+  guard res.exit_code == 0 else {
+    let joined = args.join(" ")
+    fail("Command failed (\{res.exit_code}): \{cmd} \{joined}")
+  }
+}
+
+///|
+fn main {
+  let root = find_repo_root()
+  let tmp = @fs.tmpdir(prefix="svgdiff-wasm-")
+  defer (@fs.remove(tmp, recursive=true, allow_missing=true) catch { _ => () })
+  run_checked(
+    "moon",
+    ["build", "modules/svgdiff/cmd/svgdiff", "--target", "native", "--release"],
+    cwd=root,
+  )
+  run_checked(
+    "moon",
+    [
+      "build", "modules/svgdiff/cmd/svgdiff_wasm", "--target", "wasm", "--release",
+    ],
+    cwd=root,
+  )
+  let native_cli = "\{root}/_build/native/release/build/Milky2018/svgdiff/cmd/svgdiff/svgdiff.exe"
+  let native_report = "\{tmp}/native-report.json"
+  let cli_res = @process.run(
+    native_cli,
+    [
+      "testdata/before.svg", "testdata/after.svg", "--agent-json", "--perceptual-background",
+      "#ffffff", "--flip-pixels-per-degree", "60", "--flip-error-threshold", "0.05",
+    ],
+    cwd=root,
+    stdout=ToFile(native_report),
+    stderr=Inherit,
+  )
+  guard cli_res.exit_code == 0 else {
+    fail("Native svgdiff CLI failed with exit code \{cli_res.exit_code}")
+  }
+  run_checked(
+    "node",
+    [
+      "scripts/wasm-smoke.mjs", "_build/wasm/release/build/Milky2018/svgdiff/cmd/svgdiff_wasm/svgdiff_wasm.wasm",
+      "testdata/before.svg", "testdata/after.svg", native_report,
+    ],
+    cwd=root,
+  )
+}

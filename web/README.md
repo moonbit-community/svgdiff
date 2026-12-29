@@ -7,7 +7,7 @@ remain owned by the MoonBit root and engine packages.
 ## Build and preview
 
 ```sh
-sh scripts/build-pages.sh
+moon run --target native scripts/build-pages.mbtx
 python3 -m http.server 4173 --directory _site
 ```
 
@@ -29,7 +29,7 @@ WebAssembly loading require an HTTP origin. `_site` is generated and ignored.
   the canonical engine-produced Difference raster, or a host error without a
   partial report.
 - `modules/svgdiff/html_report_assets.mbt` remains the canonical Report
-  Inspector behavior and styling. `scripts/build-pages.mjs` extracts those raw
+  Inspector behavior and styling. `scripts/build-pages.mbtx` extracts those raw
   assets into `_site`, so
   the native self-contained HTML and GitHub Pages do not maintain two viewer
   implementations.

@@ -40,10 +40,10 @@ jobs:
       - name: Test and package
         shell: bash
         run: |
-          sh scripts/check-release-tag.sh "$GITHUB_REF_NAME"
+          moon run --target wasm scripts/check-release-tag.mbtx -- "$GITHUB_REF_NAME"
           moon check --target native --warn-list +73
           moon test --target native
-          sh scripts/package-release.sh --archive
+          moon run --target native scripts/package-release.mbtx -- --archive
           mkdir -p _release
           cp dist/*.tar.gz _release/
       - uses: actions/upload-artifact@v4

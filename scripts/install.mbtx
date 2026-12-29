@@ -1,0 +1,115 @@
+----
+import {
+  "moonbitlang/core/async",
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/async/stdio",
+  "moonbitlang/core/env",
+  "moonbitlang/core/path",
+}
+----
+
+///|
+async fn find_repo_root() -> String {
+  let start = match @env.current_dir() {
+    Some(dir) => dir
+    None => "."
+  }
+  let mut current = @path.Path(start).resolve()
+  while true {
+    let manifest = (current / @path.Path("modules/svgdiff/moon.mod")).to_string()
+    let work = (current / @path.Path("moon.work")).to_string()
+    if @fs.exists(manifest) && @fs.exists(work) {
+      return current.to_string()
+    }
+    let parent = current.dirname()
+    if parent == current {
+      fail("Could not locate svgdiff repository root from \{start}")
+    }
+    current = parent
+  }
+  start
+}
+
+///|
+fn usage_text() -> String {
+  "Usage: install.mbtx [--bindir DIR]\n"
+}
+
+///|
+fn path_contains_dir(path_env : String, dir : String) -> Bool {
+  let sep = @path.delimiter.to_string()
+  for entry in path_env.split(sep) {
+    if entry.to_owned() == dir {
+      return true
+    }
+  }
+  false
+}
+
+///|
+fn main {
+  let home = @env.get_env_var("HOME").unwrap_or("")
+  let mut bindir = match @env.get_env_var("SVGDIFF_INSTALL_DIR") {
+    Some(dir) if !dir.is_empty() => dir
+    _ => "\{home}/.local/bin"
+  }
+  let args = @env.args()
+  let mut i = 1
+  while i < args.length() {
+    match args[i] {
+      "--bindir" => {
+        if i + 1 >= args.length() {
+          @stdio.stderr.text.write(usage_text())
+          @env.exit(2)
+        }
+        bindir = args[i + 1]
+        i += 2
+      }
+      "--help" => {
+        @stdio.stdout.text.write(usage_text())
+        @env.exit(0)
+      }
+      _ => {
+        @stdio.stderr.text.write(usage_text())
+        @env.exit(2)
+      }
+    }
+  }
+  let root = find_repo_root()
+  let build = @process.run(
+    "moon",
+    ["build", "--target", "native", "--release", "modules/svgdiff/cmd/svgdiff"],
+    cwd=root,
+    stdout=Discard,
+    stderr=Inherit,
+  )
+  if build.exit_code != 0 {
+    @env.exit(build.exit_code)
+  }
+  let binary = "\{root}/_build/native/release/build/Milky2018/svgdiff/cmd/svgdiff/svgdiff.exe"
+  if !@fs.exists(binary) || !@fs.can_execute(binary) {
+    @stdio.stderr.text.write("Release binary was not produced at \{binary}\n")
+    @env.exit(1)
+  }
+  @fs.mkdir(bindir, recursive=true, allow_existing=true)
+  let target = "\{bindir}/svgdiff"
+  let bytes = @fs.read_binary(binary)
+  @fs.remove(target, allow_missing=true)
+  @fs.write_binary(
+    target,
+    bytes[:],
+    create_mode=CreateOrTruncate,
+    permission=0o755,
+  )
+  if !(@async.platform is Windows) {
+    @fs.chmod(target, 0o755)
+  }
+  println("Installed svgdiff to \{target}")
+  let path_env = @env.get_env_var("PATH").unwrap_or("")
+  if path_contains_dir(path_env, bindir) {
+    println("The install directory is already on PATH.")
+  } else {
+    println("Add it to this shell with: export PATH=\"\{bindir}:$PATH\"")
+  }
+}

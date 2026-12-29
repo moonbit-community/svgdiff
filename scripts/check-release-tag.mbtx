@@ -1,0 +1,65 @@
+----
+import {
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/stdio",
+  "moonbitlang/core/env",
+  "moonbitlang/core/path",
+}
+----
+
+///|
+async fn find_repo_root() -> String {
+  let start = match @env.current_dir() {
+    Some(dir) => dir
+    None => "."
+  }
+  let mut current = @path.Path(start).resolve()
+  while true {
+    let manifest = (current / @path.Path("modules/svgdiff/moon.mod")).to_string()
+    let work = (current / @path.Path("moon.work")).to_string()
+    if @fs.exists(manifest) && @fs.exists(work) {
+      return current.to_string()
+    }
+    let parent = current.dirname()
+    if parent == current {
+      fail("Could not locate svgdiff repository root from \{start}")
+    }
+    current = parent
+  }
+  start
+}
+
+///|
+fn extract_module_version(manifest_text : String) -> String raise {
+  for line_view in manifest_text.split("\n") {
+    let line = line_view.trim_end(chars="\r")
+    if line.has_prefix("version = \"") {
+      let rest = line[11:]
+      if rest.find("\"") is Some(end_idx) {
+        return rest[:end_idx].to_owned()
+      }
+    }
+  }
+  fail("Unable to extract module version from moon.mod")
+}
+
+///|
+fn main {
+  let args = @env.args()
+  if args.length() != 2 {
+    @stdio.stderr.text.write("Usage: check-release-tag.mbtx TAG\n")
+    @env.exit(2)
+  }
+  let tag = args[1]
+  let root = find_repo_root()
+  let manifest = @fs.read_text("\{root}/modules/svgdiff/moon.mod")
+  let module_version = extract_module_version(manifest)
+  let expected_tag = "v\{module_version}"
+  if tag != expected_tag {
+    @stdio.stderr.text.write(
+      "Release tag \{tag} does not match module version \{module_version}; expected \{expected_tag}\n",
+    )
+    @env.exit(1)
+  }
+  println("Release tag matches module version: \{expected_tag}")
+}

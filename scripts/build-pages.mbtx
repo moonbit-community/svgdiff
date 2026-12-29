@@ -1,0 +1,130 @@
+----
+import {
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/env",
+  "moonbitlang/core/path",
+}
+----
+
+///|
+async fn find_repo_root() -> String {
+  let start = match @env.current_dir() {
+    Some(dir) => dir
+    None => "."
+  }
+  let mut current = @path.Path(start).resolve()
+  while true {
+    let manifest = (current / @path.Path("modules/svgdiff/moon.mod")).to_string()
+    let work = (current / @path.Path("moon.work")).to_string()
+    if @fs.exists(manifest) && @fs.exists(work) {
+      return current.to_string()
+    }
+    let parent = current.dirname()
+    if parent == current {
+      fail("Could not locate svgdiff repository root from \{start}")
+    }
+    current = parent
+  }
+  start
+}
+
+///|
+fn extract_raw_binding(embedded_assets : String, name : String) -> String raise {
+  let start_marker = "  let \{name} =\n"
+  let end_marker = "\n  \{name}\n"
+  guard embedded_assets.find(start_marker) is Some(start_idx) else {
+    fail("Unable to extract MoonBit raw binding \{name}")
+  }
+  let body_start = start_idx + start_marker.length()
+  let after_start = embedded_assets[body_start:]
+  guard after_start.find(end_marker) is Some(rel_end) else {
+    fail("Unable to extract MoonBit raw binding \{name}")
+  }
+  let body = after_start[:rel_end]
+  let out = StringBuilder()
+  let mut first = true
+  for line_view in body.split("\n") {
+    let line = line_view.trim_end(chars="\r")
+    guard line.find("#|") is Some(marker_idx) else {
+      fail("Unexpected \{name} asset line: \{line}")
+    }
+    if !first {
+      out.write_char('\n')
+    }
+    first = false
+    out.write_stringview(line[marker_idx + 2:])
+  }
+  out.write_char('\n')
+  out.to_string()
+}
+
+///|
+async fn copy_recursive(src : String, dst : String) -> Unit {
+  match @fs.kind(src) {
+    Directory => {
+      @fs.mkdir(dst, recursive=true, allow_existing=true)
+      let entries = @fs.readdir(src, include_hidden=true, sort=true)
+      for entry in entries {
+        copy_recursive("\{src}/\{entry}", "\{dst}/\{entry}")
+      }
+    }
+    _ => {
+      let data = @fs.read_binary(src)
+      @fs.write_binary(dst, data[:], create_mode=CreateOrTruncate)
+    }
+  }
+}
+
+///|
+fn main {
+  let root = find_repo_root()
+  let build = @process.run(
+    "moon",
+    [
+      "build", "modules/svgdiff/cmd/svgdiff_wasm", "--target", "wasm", "--release",
+    ],
+    cwd=root,
+    stdout=Inherit,
+    stderr=Inherit,
+  )
+  guard build.exit_code == 0 else {
+    fail("moon build svgdiff_wasm failed with exit code \{build.exit_code}")
+  }
+  let output = "\{root}/_site"
+  let asset_output = "\{output}/assets"
+  let embedded_assets = @fs.read_text(
+    "\{root}/modules/svgdiff/html_report_assets.mbt",
+  )
+  let styles = extract_raw_binding(embedded_assets, "styles")
+  let script = extract_raw_binding(embedded_assets, "script")
+  @fs.remove(output, recursive=true, allow_missing=true)
+  @fs.mkdir(asset_output, recursive=true, allow_existing=true)
+  copy_recursive("\{root}/web", output)
+  let license_bytes = @fs.read_binary("\{root}/LICENSE")
+  @fs.write_binary(
+    "\{output}/LICENSE.txt",
+    license_bytes[:],
+    create_mode=CreateOrTruncate,
+  )
+  @fs.write_text(
+    "\{asset_output}/report-inspector.css",
+    styles,
+    create_mode=CreateOrTruncate,
+  )
+  @fs.write_text(
+    "\{asset_output}/report-inspector.js",
+    script,
+    create_mode=CreateOrTruncate,
+  )
+  let wasm_bytes = @fs.read_binary(
+    "\{root}/_build/wasm/release/build/Milky2018/svgdiff/cmd/svgdiff_wasm/svgdiff_wasm.wasm",
+  )
+  @fs.write_binary(
+    "\{asset_output}/svgdiff_wasm.wasm",
+    wasm_bytes[:],
+    create_mode=CreateOrTruncate,
+  )
+  @fs.write_text("\{output}/.nojekyll", "", create_mode=CreateOrTruncate)
+  println("GitHub Pages artifact: \{output}")
+}

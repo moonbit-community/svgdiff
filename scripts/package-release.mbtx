@@ -1,0 +1,170 @@
+----
+import {
+  "moonbitlang/core/async",
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/async/stdio",
+  "moonbitlang/core/async/types",
+  "moonbitlang/core/crypto/sha256",
+  "moonbitlang/core/encoding/hex",
+  "moonbitlang/core/env",
+  "moonbitlang/core/path",
+}
+----
+
+///|
+async fn find_repo_root() -> String {
+  let start = match @env.current_dir() {
+    Some(dir) => dir
+    None => "."
+  }
+  let mut current = @path.Path(start).resolve()
+  while true {
+    let manifest = (current / @path.Path("modules/svgdiff/moon.mod")).to_string()
+    let work = (current / @path.Path("moon.work")).to_string()
+    if @fs.exists(manifest) && @fs.exists(work) {
+      return current.to_string()
+    }
+    let parent = current.dirname()
+    if parent == current {
+      fail("Could not locate svgdiff repository root from \{start}")
+    }
+    current = parent
+  }
+  start
+}
+
+///|
+fn extract_module_version(manifest_text : String) -> String raise {
+  for line_view in manifest_text.split("\n") {
+    let line = line_view.trim_end(chars="\r")
+    if line.has_prefix("version = \"") {
+      let rest = line[11:]
+      if rest.find("\"") is Some(end_idx) {
+        return rest[:end_idx].to_owned()
+      }
+    }
+  }
+  fail("Unable to extract module version from moon.mod")
+}
+
+///|
+fn usage_text() -> String {
+  "Usage: package-release.mbtx [--output DIR] [--archive]\n"
+}
+
+///|
+fn detect_platform() -> (String, String)? {
+  match @env.get_env_var("RUNNER_OS") {
+    Some("Linux") => Some(("linux-x64", "svgdiff"))
+    Some("Windows") => Some(("windows-x64", "svgdiff.exe"))
+    Some("macOS") | Some("Darwin") => Some(("macos-arm64", "svgdiff"))
+    Some(other) if !other.is_empty() => None
+    _ =>
+      match @async.platform {
+        Linux => Some(("linux-x64", "svgdiff"))
+        Windows => Some(("windows-x64", "svgdiff.exe"))
+        MacOS => Some(("macos-arm64", "svgdiff"))
+        @types.Platform::.. => None
+      }
+  }
+}
+
+///|
+fn sha256_hex(data : Bytes) -> String {
+  @hex.encode(@sha256.sum256(data[:])[:])
+}
+
+///|
+fn main {
+  let root = find_repo_root()
+  let mut output_root = "\{root}/dist"
+  let mut archive = false
+  let args = @env.args()
+  let mut i = 1
+  while i < args.length() {
+    match args[i] {
+      "--output" => {
+        if i + 1 >= args.length() {
+          @stdio.stderr.text.write(usage_text())
+          @env.exit(2)
+        }
+        output_root = args[i + 1]
+        i += 2
+      }
+      "--archive" => {
+        archive = true
+        i += 1
+      }
+      "--help" => {
+        @stdio.stdout.text.write(usage_text())
+        @env.exit(0)
+      }
+      _ => {
+        @stdio.stderr.text.write(usage_text())
+        @env.exit(2)
+      }
+    }
+  }
+  let manifest = @fs.read_text("\{root}/modules/svgdiff/moon.mod")
+  let version = extract_module_version(manifest)
+  let (platform, executable) = match detect_platform() {
+    Some(pair) => pair
+    None => {
+      @stdio.stderr.text.write("Unsupported release platform\n")
+      @env.exit(1)
+    }
+  }
+  let build = @process.run(
+    "moon",
+    ["build", "--target", "native", "--release", "modules/svgdiff/cmd/svgdiff"],
+    cwd=root,
+    stdout=Inherit,
+    stderr=Inherit,
+  )
+  if build.exit_code != 0 {
+    @env.exit(build.exit_code)
+  }
+  let binary = "\{root}/_build/native/release/build/Milky2018/svgdiff/cmd/svgdiff/svgdiff.exe"
+  let bundle_name = "svgdiff-\{version}-\{platform}"
+  let bundle = "\{output_root}/\{bundle_name}"
+  let tarball = "\{bundle}.tar.gz"
+  @fs.remove(bundle, recursive=true, allow_missing=true)
+  @fs.remove(tarball, allow_missing=true)
+  @fs.mkdir(bundle, recursive=true, allow_existing=true)
+  let binary_bytes = @fs.read_binary(binary)
+  let license_bytes = @fs.read_binary("\{root}/LICENSE")
+  let exe_path = "\{bundle}/\{executable}"
+  let license_path = "\{bundle}/LICENSE"
+  @fs.write_binary(
+    exe_path,
+    binary_bytes[:],
+    create_mode=CreateOrTruncate,
+    permission=0o755,
+  )
+  if !(@async.platform is Windows) {
+    @fs.chmod(exe_path, 0o755)
+  }
+  @fs.write_binary(
+    license_path,
+    license_bytes[:],
+    create_mode=CreateOrTruncate,
+    permission=0o644,
+  )
+  let sums = "\{sha256_hex(license_bytes)}  LICENSE\n\{sha256_hex(binary_bytes)}  \{executable}\n"
+  @fs.write_text("\{bundle}/SHA256SUMS", sums, create_mode=CreateOrTruncate)
+  println("Created \{bundle}")
+  if archive {
+    let tar = @process.run(
+      "tar",
+      ["-czf", "\{bundle_name}.tar.gz", bundle_name],
+      cwd=output_root,
+      stdout=Inherit,
+      stderr=Inherit,
+    )
+    if tar.exit_code != 0 {
+      @env.exit(tar.exit_code)
+    }
+    println("Created \{tarball}")
+  }
+}

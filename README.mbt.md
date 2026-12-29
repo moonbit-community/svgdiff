@@ -82,9 +82,9 @@ moon info
 moon fmt
 moon check --target all --warn-list +73
 moon test --target all
-sh scripts/test-cli.sh
-sh scripts/test-wasm.sh
-sh scripts/build-pages.sh
+moon run --target native scripts/test-cli.mbtx
+moon run --target native scripts/test-wasm.mbtx
+moon run --target native scripts/build-pages.mbtx
 ```
 
 Licensed under Apache-2.0.

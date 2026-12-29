@@ -1,0 +1,277 @@
+----
+import {
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/env",
+  "moonbitlang/core/path",
+}
+----
+
+///|
+async fn find_repo_root() -> String {
+  let start = match @env.current_dir() {
+    Some(dir) => dir
+    None => "."
+  }
+  let mut current = @path.Path(start).resolve()
+  while true {
+    let manifest = (current / @path.Path("modules/svgdiff/moon.mod")).to_string()
+    let work = (current / @path.Path("moon.work")).to_string()
+    if @fs.exists(manifest) && @fs.exists(work) {
+      return current.to_string()
+    }
+    let parent = current.dirname()
+    if parent == current {
+      fail("Could not locate svgdiff repository root from \{start}")
+    }
+    current = parent
+  }
+  start
+}
+
+///|
+fn extract_module_version(manifest_text : String) -> String raise {
+  for line_view in manifest_text.split("\n") {
+    let line = line_view.trim_end(chars="\r")
+    if line.has_prefix("version = \"") {
+      let rest = line[11:]
+      if rest.find("\"") is Some(end_idx) {
+        return rest[:end_idx].to_owned()
+      }
+    }
+  }
+  fail("Unable to extract module version from moon.mod")
+}
+
+///|
+fn is_allowed_svgdiff_path(path : String) -> Result[Unit, String] {
+  match path {
+    "LICENSE"
+    | "README.md"
+    | "README.mbt.md"
+    | "SKILL.md"
+    | "moon.mod"
+    | "moon.pkg"
+    | "pkg.generated.mbti"
+    | "svgdiff.mbt"
+    | "html_report.mbt"
+    | "html_report_assets.mbt" => Ok(())
+    _ =>
+      if path.has_prefix("engine/") ||
+        path.has_prefix("cmd/cli/") ||
+        path.has_prefix("cmd/svgdiff/") {
+        if path.has_suffix("_test.mbt") || path.has_suffix("_wbtest.mbt") {
+          Err("Registry package contains a test source: \{path}")
+        } else {
+          Ok(())
+        }
+      } else {
+        Err("Registry package contains an unexpected path: \{path}")
+      }
+  }
+}
+
+///|
+fn is_allowed_codec_path(path : String) -> Bool {
+  match path {
+    "LICENSE"
+    | "README.mbt.md"
+    | "moon.mod"
+    | "moon.pkg"
+    | "pkg.generated.mbti"
+    | "color_metadata.mbt"
+    | "jpeg_decode.mbt"
+    | "jpeg_tables.mbt"
+    | "png_color.mbt"
+    | "png_decode.mbt"
+    | "png_filter.mbt"
+    | "types.mbt" => true
+    _ => false
+  }
+}
+
+///|
+async fn list_zip_files(archive_path : String) -> Array[String] {
+  let res = @process.run(
+    "unzip",
+    ["-Z1", archive_path],
+    stdout=Collect,
+    stderr=Inherit,
+  )
+  guard res.exit_code == 0 else {
+    fail("unzip -Z1 \{archive_path} failed with exit code \{res.exit_code}")
+  }
+  let files : Array[String] = []
+  for line_view in res.stdout_text().split("\n") {
+    let line = line_view.trim_end(chars="\r").to_owned()
+    if !line.is_empty() && !line.has_suffix("/") {
+      files.push(line)
+    }
+  }
+  files
+}
+
+///|
+async fn extract_zip(archive_path : String, dest_dir : String) -> Unit {
+  let res = @process.run(
+    "unzip",
+    ["-q", archive_path, "-d", dest_dir],
+    stdout=Inherit,
+    stderr=Inherit,
+  )
+  guard res.exit_code == 0 else {
+    fail("unzip -q \{archive_path} failed with exit code \{res.exit_code}")
+  }
+}
+
+///|
+fn main {
+  let root = find_repo_root()
+  let tmp = @fs.tmpdir(prefix="svgdiff-module-package-")
+  defer (@fs.remove(tmp, recursive=true, allow_missing=true) catch { _ => () })
+  let version = extract_module_version(
+    @fs.read_text("\{root}/modules/svgdiff/moon.mod"),
+  )
+  let archive_path = "\{root}/_build/publish/Milky2018-svgdiff-\{version}.zip"
+  let codec_version = extract_module_version(
+    @fs.read_text("\{root}/modules/raster_codec/moon.mod"),
+  )
+  let codec_archive_path = "\{root}/_build/publish/Milky2018-svgdiff-raster-codec-\{codec_version}.zip"
+
+  let pkg_svgdiff = @process.run(
+    "moon",
+    ["-C", "modules/svgdiff", "package", "--list"],
+    cwd=root,
+    stdout=Discard,
+    stderr=Discard,
+  )
+  guard pkg_svgdiff.exit_code == 0 else {
+    fail("moon -C modules/svgdiff package --list failed")
+  }
+  guard @fs.exists(archive_path) else {
+    fail("Missing archive \{archive_path}")
+  }
+
+  let pkg_codec = @process.run(
+    "moon",
+    ["package", "--list"],
+    cwd="\{root}/modules/raster_codec",
+    stdout=Discard,
+    stderr=Discard,
+  )
+  guard pkg_codec.exit_code == 0 else {
+    fail("moon package --list in modules/raster_codec failed")
+  }
+  guard @fs.exists(codec_archive_path) else {
+    fail("Missing codec archive \{codec_archive_path}")
+  }
+
+  let svgdiff_files : Map[String, Bool] = Map([])
+  for name in list_zip_files(archive_path) {
+    match is_allowed_svgdiff_path(name) {
+      Ok(_) => svgdiff_files[name] = true
+      Err(msg) => fail(msg)
+    }
+  }
+
+  for name in list_zip_files(codec_archive_path) {
+    guard is_allowed_codec_path(name) else {
+      fail("Raster codec package contains an unexpected path: \{name}")
+    }
+  }
+
+  let required_paths = [
+    "LICENSE", "README.mbt.md", "SKILL.md", "moon.mod", "moon.pkg", "svgdiff.mbt",
+    "html_report.mbt", "html_report_assets.mbt", "engine/moon.pkg", "engine/internal/source/css_color/moon.pkg",
+    "engine/internal/source/css_color/color.mbt", "engine/internal/source/number_parser/moon.pkg",
+    "engine/internal/source/number_parser/number_parser.mbt", "engine/model/report_model.mbt",
+    "engine/internal/diff/comparison_pipeline.mbt", "cmd/cli/moon.pkg", "cmd/cli/cli.mbt",
+    "cmd/svgdiff/moon.pkg", "cmd/svgdiff/main.mbt",
+  ]
+  for required in required_paths {
+    guard svgdiff_files.contains(required) else {
+      fail("Registry package missing required path: \{required}")
+    }
+  }
+
+  extract_zip(archive_path, "\{tmp}/svgdiff")
+  extract_zip(codec_archive_path, "\{tmp}/svgdiff-raster-codec")
+  @fs.mkdir("\{tmp}/consumer", recursive=true, allow_existing=true)
+
+  @fs.write_text(
+    "\{tmp}/moon.work",
+    "members = [\n  \"svgdiff\",\n  \"svgdiff-raster-codec\",\n  \"consumer\",\n]\n",
+    create_mode=CreateOrTruncate,
+  )
+  @fs.write_text(
+    "\{tmp}/consumer/moon.mod",
+    "name = \"svgdiff-package-consumer\"\nversion = \"0.0.0\"\npreferred_target = \"wasm\"\n\nimport {\n  \"Milky2018/svgdiff@\{version}\",\n}\n",
+    create_mode=CreateOrTruncate,
+  )
+  @fs.write_text(
+    "\{tmp}/consumer/moon.pkg",
+    "import {\n  \"Milky2018/svgdiff\",\n}\n\npkgtype(kind: \"executable\")\n",
+    create_mode=CreateOrTruncate,
+  )
+  let consumer_main =
+    #|///|
+    #|fn main {
+    #|  let before = "<svg width='16' height='16'><rect width='8' height='8' fill='red'/></svg>"
+    #|  let after = "<svg width='16' height='16'><rect width='8' height='8' fill='blue'/></svg>"
+    #|  let report = @svgdiff.compare(
+    #|    before,
+    #|    after,
+    #|    @svgdiff.ComparisonProfile::v1_default(),
+    #|  )
+    #|  guard report.schema_version == "5.0" else { abort("wrong schema") }
+    #|  guard report.analysis_status == "complete" else { abort("incomplete report") }
+    #|  guard report.atomic_differences.length() > 0 else { abort("missing difference") }
+    #|  let resource_svg = "<svg xmlns='http://www.w3.org/2000/svg'><image href='asset.png'/></svg>"
+    #|  let bundled = @svgdiff.compare_with_resources(
+    #|    resource_svg,
+    #|    resource_svg,
+    #|    @svgdiff.ComparisonProfile::v1_default(),
+    #|    {
+    #|      entries: [
+    #|        {
+    #|          locator: "asset.png",
+    #|          media_type: "image/png",
+    #|          bytes: Default::default(),
+    #|        },
+    #|      ],
+    #|    },
+    #|    @svgdiff.ResourceBundle::empty(),
+    #|  )
+    #|  guard bundled.analysis_status == "partial" else {
+    #|    abort("resource bundle API unavailable")
+    #|  }
+    #|}
+    #|
+  @fs.write_text(
+    "\{tmp}/consumer/main.mbt",
+    consumer_main,
+    create_mode=CreateOrTruncate,
+  )
+
+  let check_res = @process.run(
+    "moon",
+    ["check", "--target", "all"],
+    cwd=tmp,
+    stdout=Inherit,
+    stderr=Inherit,
+  )
+  guard check_res.exit_code == 0 else {
+    fail("Independent consumer moon check --target all failed")
+  }
+  let run_res = @process.run(
+    "moon",
+    ["run", "--target", "native", "consumer"],
+    cwd=tmp,
+    stdout=Inherit,
+    stderr=Inherit,
+  )
+  guard run_res.exit_code == 0 else {
+    fail("Independent consumer moon run --target native consumer failed")
+  }
+  println("MoonBit publication package and independent consumer: ok")
+}

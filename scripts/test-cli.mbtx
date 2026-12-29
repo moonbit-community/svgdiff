@@ -1,0 +1,587 @@
+----
+import {
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/encoding/base64",
+  "moonbitlang/core/env",
+  "moonbitlang/core/json",
+  "moonbitlang/core/path",
+}
+----
+
+///|
+async fn find_repo_root() -> String {
+  let start = match @env.current_dir() {
+    Some(dir) => dir
+    None => "."
+  }
+  let mut current = @path.Path(start).resolve()
+  while true {
+    let manifest = (current / @path.Path("modules/svgdiff/moon.mod")).to_string()
+    let work = (current / @path.Path("moon.work")).to_string()
+    if @fs.exists(manifest) && @fs.exists(work) {
+      return current.to_string()
+    }
+    let parent = current.dirname()
+    if parent == current {
+      fail("Could not locate svgdiff repository root from \{start}")
+    }
+    current = parent
+  }
+  start
+}
+
+///|
+fn extract_module_version(manifest_text : String) -> String raise {
+  for line_view in manifest_text.split("\n") {
+    let line = line_view.trim_end(chars="\r")
+    if line.has_prefix("version = \"") {
+      let rest = line[11:]
+      if rest.find("\"") is Some(end_idx) {
+        return rest[:end_idx].to_owned()
+      }
+    }
+  }
+  fail("Unable to extract module version from moon.mod")
+}
+
+///|
+fn json_obj(j : Json, ctx : String) -> Map[String, Json] raise {
+  match j {
+    Object(map) => map
+    _ => fail("Expected JSON object for \{ctx}")
+  }
+}
+
+///|
+fn json_field(j : Json, key : String) -> Json raise {
+  let map = json_obj(j, key)
+  match map.get(key) {
+    Some(v) => v
+    None => fail("Missing JSON field '\{key}'")
+  }
+}
+
+///|
+fn json_has(j : Json, key : String) -> Bool raise {
+  json_obj(j, key).contains(key)
+}
+
+///|
+fn json_str(j : Json, ctx : String) -> String raise {
+  match j {
+    String(s) => s
+    _ => fail("Expected JSON string for \{ctx}")
+  }
+}
+
+///|
+fn json_num(j : Json, ctx : String) -> Double raise {
+  match j {
+    Number(n, ..) => n
+    _ => fail("Expected JSON number for \{ctx}")
+  }
+}
+
+///|
+fn json_arr(j : Json, ctx : String) -> Array[Json] raise {
+  match j {
+    Array(a) => a
+    _ => fail("Expected JSON array for \{ctx}")
+  }
+}
+
+///|
+fn line_count(text : String) -> Int32 {
+  let mut count = 0
+  for ch in text {
+    if ch == '\n' {
+      count += 1
+    }
+  }
+  count
+}
+
+///|
+fn first_line(text : String) -> String {
+  match text.split_once("\n") {
+    Some((head, _)) => head.trim_end(chars="\r").to_owned()
+    None => text.trim_end(chars="\r").to_owned()
+  }
+}
+
+///|
+fn has_exact_line(text : String, target : String) -> Bool {
+  for line_view in text.split("\n") {
+    if line_view.trim_end(chars="\r").to_owned() == target {
+      return true
+    }
+  }
+  false
+}
+
+///|
+fn has_line_matching(text : String, pred : (String) -> Bool) -> Bool {
+  for line_view in text.split("\n") {
+    if pred(line_view.trim_end(chars="\r").to_owned()) {
+      return true
+    }
+  }
+  false
+}
+
+///|
+async fn run_cli(
+  root : String,
+  target : String,
+  cli_args : Array[String],
+  stdin~ : @process.ProcessInput = Inherit,
+) -> @process.ProcessResult {
+  let args : Array[String] = [
+    "run", "-q", "--target", target, "modules/svgdiff/cmd/svgdiff", "--",
+  ]
+  for arg in cli_args {
+    args.push(arg)
+  }
+  @process.run("moon", args, cwd=root, stdin~, stdout=Collect, stderr=Collect)
+}
+
+///|
+fn assert_status(
+  res : @process.ProcessResult,
+  expected : Int32,
+  label : String,
+) -> Unit raise {
+  guard res.exit_code == expected else {
+    fail(
+      "Expected exit status \{expected}, got \{res.exit_code} for \{label}\nstderr: \{res.stderr_text()}",
+    )
+  }
+}
+
+///|
+fn main {
+  let root = find_repo_root()
+  let tmp = @fs.tmpdir(prefix="svgdiff-cli-")
+  let wasi_rel = "_build/svgdiff-wasm-cli-\{@env.now()}"
+  let wasi_tmp = "\{root}/\{wasi_rel}"
+  @fs.mkdir(wasi_tmp, recursive=true, allow_existing=true)
+  defer {
+    @fs.remove(tmp, recursive=true, allow_missing=true) catch {
+      _ => ()
+    }
+    @fs.remove(wasi_tmp, recursive=true, allow_missing=true) catch {
+      _ => ()
+    }
+  }
+
+  // 1. Default native JSON report
+  let res1 = run_cli(root, "native", [
+    "testdata/before.svg", "testdata/after.svg",
+  ])
+  assert_status(res1, 0, "default native run")
+  guard res1.stderr_text().is_empty() else {
+    fail("Expected empty stderr on default run: \{res1.stderr_text()}")
+  }
+  let report_bytes = res1.stdout_binary()
+  let report_json = @json.parse(res1.stdout_text())
+  guard json_str(json_field(report_json, "schema_version"), "schema_version") ==
+    "5.0" else {
+    fail("Expected schema_version 5.0")
+  }
+  guard json_str(json_field(report_json, "analysis_status"), "analysis_status") ==
+    "complete" else {
+    fail("Expected analysis_status complete")
+  }
+  guard json_field(report_json, "comparison") ==
+    @json.parse("{\"viewport\":{\"width\":16,\"height\":16}}") else {
+    fail("Unexpected comparison viewport")
+  }
+  let canvas = json_field(report_json, "canvas")
+  guard json_str(json_field(canvas, "status"), "canvas.status") == "computed" &&
+    json_num(json_field(canvas, "changed_pixels"), "canvas.changed_pixels") >
+    0.0 else {
+    fail("Unexpected canvas metrics")
+  }
+  let groups = json_arr(
+    json_field(report_json, "difference_groups"),
+    "difference_groups",
+  )
+  let mut total_items = 0
+  for g in groups {
+    total_items += json_arr(json_field(g, "items"), "items").length()
+  }
+  guard total_items == 1 else { fail("Expected 1 difference item") }
+  let first_group = groups[0]
+  guard json_str(json_field(first_group, "category"), "category") == "paint" else {
+    fail("Expected paint category")
+  }
+  let first_item = json_arr(json_field(first_group, "items"), "items")[0]
+  guard json_str(
+      json_field(json_field(first_item, "effective"), "relation"),
+      "effective.relation",
+    ) ==
+    "different" else {
+    fail("Expected effective.relation == different")
+  }
+  let first_item_id = json_field(first_item, "id")
+  let events = json_arr(json_field(report_json, "events"), "events")
+  guard json_field(events[0], "difference_ids") == Json::array([first_item_id]) else {
+    fail("Expected events[0].difference_ids to match item id")
+  }
+  let regions = json_arr(json_field(events[0], "regions"), "regions")
+  guard json_str(json_field(regions[0], "kind"), "region.kind") ==
+    "conservative" else {
+    fail("Expected conservative region kind")
+  }
+  guard json_arr(json_field(report_json, "limitations"), "limitations").is_empty() else {
+    fail("Expected empty limitations")
+  }
+  for
+    forbidden in [
+      "profile", "coverage_matrix", "impact_assessment", "atomic_differences",
+    ] {
+    guard !json_has(report_json, forbidden) else {
+      fail("Unexpected legacy top-level field: \{forbidden}")
+    }
+  }
+
+  // 2. Compact --agent-json
+  let res2 = run_cli(root, "native", [
+    "testdata/before.svg", "testdata/after.svg", "--agent-json",
+  ])
+  assert_status(res2, 0, "--agent-json")
+  guard res2.stderr_text().is_empty() else {
+    fail("Expected empty stderr on --agent-json")
+  }
+  let agent_text = res2.stdout_text()
+  guard line_count(agent_text) == 1 else {
+    fail("Expected 1 line for --agent-json")
+  }
+  guard res2.stdout_binary().length() < report_bytes.length() else {
+    fail("Expected --agent-json to be smaller than pretty report")
+  }
+  guard @json.parse(agent_text) == report_json else {
+    fail("Expected --agent-json to equal pretty report JSON")
+  }
+
+  // 3. --perceptual-background
+  let res3 = run_cli(root, "native", [
+    "testdata/before.svg", "testdata/after.svg", "--perceptual-background", "#336699",
+  ])
+  assert_status(res3, 0, "--perceptual-background")
+  guard res3.stderr_text().is_empty() else {
+    fail("Expected empty stderr on --perceptual-background")
+  }
+  let bg_json = @json.parse(res3.stdout_text())
+  guard json_field(json_field(bg_json, "comparison"), "perceptual_background") ==
+    @json.parse("{\"red\":51,\"green\":102,\"blue\":153}") else {
+    fail("Unexpected perceptual_background")
+  }
+  let bg_outcome = json_field(
+    json_arr(json_field(bg_json, "events"), "events")[0],
+    "outcome",
+  )
+  let pcolor = json_field(bg_outcome, "perceptual_color")
+  guard json_num(json_field(pcolor, "sample_count"), "sample_count") > 0.0 &&
+    json_num(json_field(pcolor, "mean_delta_e_ok"), "mean_delta_e_ok") > 0.0 &&
+    !json_has(bg_outcome, "perceptual_difference") else {
+    fail("Unexpected perceptual_color outcome")
+  }
+
+  // 4. --flip-pixels-per-degree and --flip-error-threshold
+  let res4 = run_cli(root, "native", [
+    "testdata/before.svg", "testdata/after.svg", "--perceptual-background", "#336699",
+    "--flip-pixels-per-degree", "20", "--flip-error-threshold", "0.05",
+  ])
+  assert_status(res4, 0, "FLIP options")
+  guard res4.stderr_text().is_empty() else {
+    fail("Expected empty stderr on FLIP options")
+  }
+  let flip_json = @json.parse(res4.stdout_text())
+  let flip_comp = json_field(flip_json, "comparison")
+  guard json_num(json_field(flip_comp, "flip_pixels_per_degree"), "ppd") == 20.0 &&
+    json_num(json_field(flip_comp, "flip_error_threshold"), "threshold") == 0.05 &&
+    json_num(
+      json_field(json_field(flip_json, "canvas"), "perceptual_difference"),
+      "canvas.perceptual_difference",
+    ) >
+    0.0 else {
+    fail("Unexpected FLIP comparison/canvas metrics")
+  }
+  let flip_pd = json_field(
+    json_field(
+      json_arr(json_field(flip_json, "events"), "events")[0],
+      "outcome",
+    ),
+    "perceptual_difference",
+  )
+  guard json_num(json_field(flip_pd, "canvas_mean"), "canvas_mean") > 0.0 &&
+    json_num(
+      json_field(json_field(flip_pd, "area_above_threshold"), "threshold"),
+      "area_above_threshold.threshold",
+    ) ==
+    0.05 &&
+    !json_has(flip_pd, "values_base64") else {
+    fail("Unexpected FLIP perceptual_difference outcome")
+  }
+
+  // 5. --width, --height, --output, --html
+  let out_json_path = "\{tmp}/output.json"
+  let out_html_path = "\{tmp}/report.html"
+  let res5 = run_cli(root, "native", [
+    "testdata/before.svg", "testdata/after.svg", "--width", "32", "--height", "24",
+    "--output", out_json_path, "--html", out_html_path,
+  ])
+  assert_status(res5, 0, "--output and --html")
+  guard res5.stdout_text().is_empty() && res5.stderr_text().is_empty() else {
+    fail("Expected empty stdout and stderr when writing to --output/--html")
+  }
+  let out_json = @json.parse(@fs.read_text(out_json_path))
+  guard json_field(json_field(out_json, "comparison"), "viewport") ==
+    @json.parse("{\"width\":32,\"height\":24}") &&
+    json_num(
+      json_field(
+        json_field(
+          json_arr(json_field(out_json, "events"), "events")[0],
+          "outcome",
+        ),
+        "linear_rgba_rmse",
+      ),
+      "linear_rgba_rmse",
+    ) >
+    0.0 else {
+    fail("Unexpected --output JSON")
+  }
+  let html = @fs.read_text(out_html_path)
+  guard html.contains("<!doctype html>") &&
+    html.contains("sandbox=\"\"") &&
+    html.contains("id=\"report-data\"") &&
+    html.contains("&quot;difference_groups&quot;") &&
+    !html.contains("&quot;coverage_matrix&quot;") else {
+    fail("Unexpected HTML report contents")
+  }
+
+  // 6. Stdin before
+  let res6 = run_cli(
+    root,
+    "native",
+    ["-", "testdata/after.svg"],
+    stdin=FromFile("\{root}/testdata/before.svg"),
+  )
+  assert_status(res6, 0, "stdin before")
+  let stdin_json = @json.parse(res6.stdout_text())
+  guard json_str(json_field(stdin_json, "schema_version"), "schema_version") ==
+    "5.0" &&
+    json_str(json_field(stdin_json, "analysis_status"), "analysis_status") ==
+    "complete" else {
+    fail("Unexpected stdin before report")
+  }
+
+  // 7. Partial analysis / limitation
+  let limited_path = "\{tmp}/limited.svg"
+  @fs.write_text(
+    limited_path,
+    "<svg width='16' height='16'><rect id='box' width='8' height='8' fill='red' stroke='red' style='fill:blue;stroke:blue;unknown:value'/></svg>\n",
+    create_mode=CreateOrTruncate,
+  )
+  let res7 = run_cli(root, "native", [
+    limited_path, limited_path, "--agent-json",
+  ])
+  assert_status(res7, 0, "partial limited svg")
+  let limited_json = @json.parse(res7.stdout_text())
+  guard json_str(json_field(limited_json, "analysis_status"), "analysis_status") ==
+    "partial" else {
+    fail("Expected partial analysis_status")
+  }
+  let mut has_style_limitation = false
+  for lim in json_arr(json_field(limited_json, "limitations"), "limitations") {
+    if json_str(json_field(lim, "code"), "limitation.code") ==
+      "renderer_style_precedence_unresolved" {
+      has_style_limitation = true
+    }
+  }
+  guard has_style_limitation else {
+    fail("Expected renderer_style_precedence_unresolved limitation")
+  }
+
+  // 8. --help
+  let res8 = run_cli(root, "native", ["--help"])
+  assert_status(res8, 0, "--help")
+  let help_text = res8.stdout_text()
+  guard has_line_matching(help_text, fn(l) { l.has_prefix("Usage: svgdiff ") }) &&
+    help_text.contains("--agent-json") else {
+    fail("Unexpected --help output")
+  }
+
+  // 9. --version
+  let res9 = run_cli(root, "native", ["--version"])
+  assert_status(res9, 0, "--version")
+  let version = extract_module_version(
+    @fs.read_text("\{root}/modules/svgdiff/moon.mod"),
+  )
+  let version_text = res9.stdout_text()
+  guard first_line(version_text) == "svgdiff \{version}" &&
+    has_exact_line(version_text, "schema: 5.0") else {
+    fail("Unexpected --version output: \{version_text}")
+  }
+
+  // 10. WASM target parity
+  let wasi_report_rel = "\{wasi_rel}/report.json"
+  let wasi_html_rel = "\{wasi_rel}/report.html"
+  let res10 = run_cli(root, "wasm", [
+    "testdata/before.svg", "testdata/after.svg", "--output", wasi_report_rel, "--html",
+    wasi_html_rel,
+  ])
+  assert_status(res10, 0, "wasm output/html")
+  guard @json.parse(@fs.read_text("\{root}/\{wasi_report_rel}")) == report_json else {
+    fail("WASM report JSON differs from native report JSON")
+  }
+  guard @fs.read_text("\{root}/\{wasi_html_rel}").contains("<!doctype html>") else {
+    fail("Missing <!doctype html> in WASM HTML report")
+  }
+
+  // 11. WASM explicit resource bundle
+  let png_bytes = @base64.decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==",
+  )
+  let red_png_rel = "\{wasi_rel}/red.png"
+  let resource_svg_rel = "\{wasi_rel}/resource.svg"
+  @fs.write_binary(
+    "\{root}/\{red_png_rel}",
+    png_bytes[:],
+    create_mode=CreateOrTruncate,
+  )
+  @fs.write_text(
+    "\{root}/\{resource_svg_rel}",
+    "<svg width='16' height='16'><image href='asset.png' width='8' height='8'/></svg>\n",
+    create_mode=CreateOrTruncate,
+  )
+  let resource_json = "{\"locator\":\"asset.png\",\"media_type\":\"image/png\",\"path\":\"\{red_png_rel}\"}"
+  let res11 = run_cli(root, "wasm", [
+    resource_svg_rel, resource_svg_rel, "--before-resource", resource_json, "--after-resource",
+    resource_json, "--agent-json",
+  ])
+  assert_status(res11, 0, "wasm resource bundle")
+  let res11_json = @json.parse(res11.stdout_text())
+  for lim in json_arr(json_field(res11_json, "limitations"), "limitations") {
+    guard json_str(json_field(lim, "code"), "limitation.code") !=
+      "resource_bundle_entry_missing" else {
+      fail("Unexpected resource_bundle_entry_missing limitation")
+    }
+  }
+
+  // 12 & 13. Checkpoint budget exhaustion (native & wasm)
+  let res12 = run_cli(root, "native", [
+    "testdata/before.svg", "testdata/after.svg", "--max-checkpoints", "1",
+  ])
+  assert_status(res12, 1, "native checkpoint budget")
+  guard res12.stderr_text().contains("checkpoint budget 1 exhausted") else {
+    fail("Expected checkpoint budget error in native stderr")
+  }
+
+  let res13 = run_cli(root, "wasm", [
+    "testdata/before.svg", "testdata/after.svg", "--max-checkpoints", "1",
+  ])
+  assert_status(res13, 1, "wasm checkpoint budget")
+  guard res13.stderr_text().contains("checkpoint budget 1 exhausted") else {
+    fail("Expected checkpoint budget error in wasm stderr")
+  }
+
+  // 14. Missing arguments
+  let res14 = run_cli(root, "native", [])
+  assert_status(res14, 2, "missing args")
+  guard res14.stdout_text().is_empty() &&
+    has_line_matching(res14.stderr_text(), fn(l) {
+      l.has_prefix("Usage: svgdiff ")
+    }) else {
+    fail("Unexpected missing-args output")
+  }
+
+  // 15 & 16. Missing input file (native & wasm)
+  let res15 = run_cli(root, "native", [
+    "\{tmp}/missing.svg",
+    "testdata/after.svg",
+  ])
+  assert_status(res15, 2, "native missing file")
+  guard res15.stdout_text().is_empty() &&
+    has_line_matching(res15.stderr_text(), fn(l) {
+      l.has_prefix("Failed to read ") && l.contains("missing.svg:")
+    }) else {
+    fail("Unexpected native missing-file output: \{res15.stderr_text()}")
+  }
+
+  let res16 = run_cli(root, "wasm", [
+    "\{wasi_rel}/missing.svg",
+    "testdata/after.svg",
+  ])
+  assert_status(res16, 2, "wasm missing file")
+  guard res16.stdout_text().is_empty() &&
+    has_line_matching(res16.stderr_text(), fn(l) {
+      l.has_prefix("Failed to read ") && l.contains("missing.svg:")
+    }) else {
+    fail("Unexpected wasm missing-file output: \{res16.stderr_text()}")
+  }
+
+  // 17. Invalid perceptual background
+  let res17 = run_cli(root, "native", [
+    "testdata/before.svg", "testdata/after.svg", "--perceptual-background", "transparent",
+  ])
+  assert_status(res17, 2, "invalid perceptual background")
+  guard res17.stdout_text().is_empty() else {
+    fail("Expected empty stdout on invalid background")
+  }
+
+  // 18. Resource limit exceeded
+  let res18 = run_cli(root, "native", [
+    "testdata/before.svg", "testdata/after.svg", "--width", "8193", "--height", "1",
+    "--agent-json",
+  ])
+  assert_status(res18, 1, "resource limit exceeded")
+  guard res18.stderr_text().is_empty() else {
+    fail("Expected empty stderr on resource limit exceeded")
+  }
+  let res18_json = @json.parse(res18.stdout_text())
+  guard json_str(json_field(res18_json, "schema_version"), "schema_version") ==
+    "5.0" &&
+    json_str(json_field(res18_json, "analysis_status"), "analysis_status") ==
+    "failed" &&
+    json_field(res18_json, "difference_groups") == Json::array([]) &&
+    json_field(res18_json, "events") == Json::array([]) &&
+    json_field(res18_json, "limitations") ==
+    @json.parse(
+      "[{\"id\":\"diagnostic:resource-limit-exceeded:raster_dimensions\",\"code\":\"resource_limit_exceeded\",\"subject\":\"raster_dimensions\",\"affects\":[\"source_semantics\",\"computed_appearance\",\"rendered_evidence\"]}]",
+    ) else {
+    fail("Unexpected resource limit exceeded report")
+  }
+
+  // 19. Malformed SVG
+  let malformed_path = "\{tmp}/malformed.svg"
+  @fs.write_text(
+    malformed_path,
+    "<svg><rect></svg>\n",
+    create_mode=CreateOrTruncate,
+  )
+  let res19 = run_cli(root, "native", [
+    malformed_path, "testdata/after.svg", "--width", "16", "--height", "16",
+  ])
+  assert_status(res19, 1, "malformed svg")
+  guard res19.stderr_text().is_empty() else {
+    fail("Expected empty stderr on malformed svg")
+  }
+  let res19_json = @json.parse(res19.stdout_text())
+  guard json_str(json_field(res19_json, "analysis_status"), "analysis_status") ==
+    "failed" &&
+    json_field(res19_json, "difference_groups") == Json::array([]) &&
+    json_field(res19_json, "events") == Json::array([]) &&
+    json_str(
+      json_field(
+        json_arr(json_field(res19_json, "limitations"), "limitations")[0],
+        "code",
+      ),
+      "limitation[0].code",
+    ) ==
+    "svg_parse_failed" else {
+    fail("Unexpected malformed svg report")
+  }
+}
