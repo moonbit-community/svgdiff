@@ -149,7 +149,7 @@ async fn run(args : ArrayView[String]) -> Int32 noraise {
 }
 
 ///|
-async fn main {
+fn main {
   let code = run(@env.args())
   if code != 0 {
     @env.exit(code)
