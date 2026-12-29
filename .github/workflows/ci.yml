@@ -30,6 +30,6 @@ jobs:
           git diff --exit-code
       - run: moon check --target all --warn-list +73
       - run: moon test --target all
-      - run: sh scripts/test-cli.sh
-      - run: sh scripts/test-wasm.sh
-      - run: sh scripts/test-module-package.sh
+      - run: moon run --target native scripts/test-cli.mbtx
+      - run: moon run --target native scripts/test-wasm.mbtx
+      - run: moon run --target native scripts/test-module-package.mbtx

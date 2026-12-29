@@ -1,0 +1,292 @@
+----
+import {
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/crypto/sha256",
+  "moonbitlang/core/encoding/hex",
+  "moonbitlang/core/env",
+  "moonbitlang/core/path",
+}
+----
+
+///|
+async fn find_repo_root() -> String {
+  let start = match @env.current_dir() {
+    Some(dir) => dir
+    None => "."
+  }
+  let mut current = @path.Path(start).resolve()
+  while true {
+    let manifest = (current / @path.Path("modules/svgdiff/moon.mod")).to_string()
+    let work = (current / @path.Path("moon.work")).to_string()
+    if @fs.exists(manifest) && @fs.exists(work) {
+      return current.to_string()
+    }
+    let parent = current.dirname()
+    if parent == current {
+      fail("Could not locate svgdiff repository root from \{start}")
+    }
+    current = parent
+  }
+  start
+}
+
+///|
+async fn command_exists(name : String) -> Bool {
+  let path_env = @env.get_env_var("PATH").unwrap_or("")
+  let sep = @path.delimiter.to_string()
+  for dir_view in path_env.split(sep) {
+    let dir = dir_view.to_owned()
+    if dir.is_empty() {
+      continue
+    }
+    let candidate = "\{dir}/\{name}"
+    if @fs.exists(candidate) && @fs.can_execute(candidate) {
+      return true
+    }
+  }
+  false
+}
+
+///|
+fn is_short_flag_char(c : Char) -> Bool {
+  (c >= 'a' && c <= 'z') ||
+  (c >= 'A' && c <= 'Z') ||
+  (c >= '0' && c <= '9') ||
+  c == '?'
+}
+
+///|
+fn is_long_flag_char(c : Char) -> Bool {
+  (c >= 'a' && c <= 'z') || c == '-'
+}
+
+///|
+fn extract_help_options(help_text : String) -> Array[String] {
+  let options : Array[String] = []
+  let mut in_options = false
+  for line_view in help_text.split("\n") {
+    let line = line_view.trim_end(chars="\r").to_owned()
+    if !in_options {
+      if line == "Options:" {
+        in_options = true
+      }
+      continue
+    }
+    if line.is_empty() {
+      break
+    }
+    if !line.has_prefix("  ") {
+      continue
+    }
+    let mut rest = line[2:]
+    if rest.length() >= 4 &&
+      rest.get_char(0) == Some('-') &&
+      rest.get_char(1) is Some(short_ch) &&
+      is_short_flag_char(short_ch) &&
+      rest.get_char(2) == Some(',') &&
+      rest.get_char(3) == Some(' ') {
+      rest = rest[4:]
+    }
+    if !rest.has_prefix("--") {
+      continue
+    }
+    let buf = StringBuilder()
+    buf.write_string("--")
+    let after = rest[2:]
+    for ch in after {
+      if is_long_flag_char(ch) {
+        buf.write_char(ch)
+      } else {
+        break
+      }
+    }
+    options.push(buf.to_string())
+  }
+  options
+}
+
+///|
+async fn hash_single_file_in_dir(dir : String) -> String {
+  let entries = @fs.readdir(dir, sort=true)
+  guard entries.length() == 1 else {
+    fail(
+      "Expected exactly 1 installed completion in \{dir}, got \{entries.length()}",
+    )
+  }
+  let data = @fs.read_binary("\{dir}/\{entries[0]}")
+  @hex.encode(@sha256.sum256(data[:])[:])
+}
+
+///|
+fn main {
+  let root = find_repo_root()
+  let tmp = @fs.tmpdir(prefix="svgdiff-completions-")
+  defer (@fs.remove(tmp, recursive=true, allow_missing=true) catch { _ => () })
+  let bash_syntax = @process.run(
+    "bash",
+    ["-n", "completions/svgdiff.bash"],
+    cwd=root,
+    stdout=Inherit,
+    stderr=Inherit,
+  )
+  guard bash_syntax.exit_code == 0 else {
+    fail("bash -n completions/svgdiff.bash failed")
+  }
+  if command_exists("zsh") {
+    let zsh_syntax = @process.run(
+      "zsh",
+      ["-n", "completions/_svgdiff"],
+      cwd=root,
+      stdout=Inherit,
+      stderr=Inherit,
+    )
+    guard zsh_syntax.exit_code == 0 else {
+      fail("zsh -n completions/_svgdiff failed")
+    }
+  }
+  if command_exists("fish") {
+    let fish_syntax = @process.run(
+      "fish",
+      ["-n", "completions/svgdiff.fish"],
+      cwd=root,
+      stdout=Inherit,
+      stderr=Inherit,
+    )
+    guard fish_syntax.exit_code == 0 else {
+      fail("fish -n completions/svgdiff.fish failed")
+    }
+  }
+  let help_res = @process.run(
+    "moon",
+    [
+      "run", "-q", "--target", "native", "modules/svgdiff/cmd/svgdiff", "--", "--help",
+    ],
+    cwd=root,
+    stdout=Collect,
+    stderr=Inherit,
+  )
+  guard help_res.exit_code == 0 else {
+    fail("svgdiff --help failed with exit code \{help_res.exit_code}")
+  }
+  let help_text = help_res.stdout_text()
+  let options = extract_help_options(help_text)
+  guard options.length() == 13 else {
+    let joined = options.join(", ")
+    fail(
+      "Expected 13 CLI options in --help, found \{options.length()}: \{joined}",
+    )
+  }
+  let bash_comp = @fs.read_text("\{root}/completions/svgdiff.bash")
+  let zsh_comp = @fs.read_text("\{root}/completions/_svgdiff")
+  let fish_comp = @fs.read_text("\{root}/completions/svgdiff.fish")
+  for option in options {
+    guard help_text.contains(option) else {
+      fail("Missing option \{option} in help text")
+    }
+    guard bash_comp.contains(option) else {
+      fail("Missing option \{option} in completions/svgdiff.bash")
+    }
+    guard zsh_comp.contains(option) else {
+      fail("Missing option \{option} in completions/_svgdiff")
+    }
+    let fish_opt = option[2:].to_owned()
+    guard fish_comp.contains(fish_opt) else {
+      fail("Missing option \{fish_opt} in completions/svgdiff.fish")
+    }
+  }
+  let bash_opt_test = @process.run(
+    "bash",
+    [
+      "-c", "source completions/svgdiff.bash\ncomplete -p svgdiff | grep -q 'complete -F _svgdiff svgdiff'\nCOMP_WORDS=(svgdiff --ag)\nCOMP_CWORD=1\n_svgdiff\ntest \"${COMPREPLY[*]}\" = \"--agent-json\"\n",
+    ],
+    cwd=root,
+    stdout=Inherit,
+    stderr=Inherit,
+  )
+  guard bash_opt_test.exit_code == 0 else {
+    fail("Bash option completion check failed")
+  }
+  @fs.write_text("\{tmp}/before.svg", "", create_mode=CreateOrTruncate)
+  let bash_file_test = @process.run(
+    "bash",
+    [
+      "-c", "source completions/svgdiff.bash\ncd \"$SVGDIFF_COMPLETION_TMP\"\nCOMP_WORDS=(svgdiff be)\nCOMP_CWORD=1\n_svgdiff\ntest \"${COMPREPLY[*]}\" = \"before.svg\"\n",
+    ],
+    cwd=root,
+    extra_env={ "SVGDIFF_COMPLETION_TMP": tmp },
+    stdout=Inherit,
+    stderr=Inherit,
+  )
+  guard bash_file_test.exit_code == 0 else {
+    fail("Bash file completion check failed")
+  }
+  for shell in ["bash", "zsh", "fish"] {
+    let dest = "\{tmp}/\{shell}"
+    let first = @process.run(
+      "moon",
+      [
+        "run", "-q", "--target", "native", "scripts/install-completions.mbtx", "--",
+        shell, "--dest", dest,
+      ],
+      cwd=root,
+      stdout=Collect,
+      stderr=Inherit,
+    )
+    guard first.exit_code == 0 else {
+      fail("First install-completions failed for \{shell}")
+    }
+    let first_hash = hash_single_file_in_dir(dest)
+    let second = @process.run(
+      "moon",
+      [
+        "run", "-q", "--target", "native", "scripts/install-completions.mbtx", "--",
+        shell, "--dest", dest,
+      ],
+      cwd=root,
+      stdout=Collect,
+      stderr=Inherit,
+    )
+    guard second.exit_code == 0 else {
+      fail("Second install-completions failed for \{shell}")
+    }
+    let second_hash = hash_single_file_in_dir(dest)
+    guard first.stdout_text() == second.stdout_text() else {
+      fail("Non-deterministic install-completions output for \{shell}")
+    }
+    guard first_hash == second_hash else {
+      fail("Non-deterministic install-completions file hash for \{shell}")
+    }
+  }
+  let fake_home = "\{tmp}/home"
+  for shell in ["bash", "zsh", "fish"] {
+    let res = @process.run(
+      "moon",
+      [
+        "run", "-q", "--target", "native", "scripts/install-completions.mbtx", "--",
+        shell,
+      ],
+      cwd=root,
+      extra_env={ "HOME": fake_home },
+      stdout=Discard,
+      stderr=Inherit,
+    )
+    guard res.exit_code == 0 else {
+      fail("Default HOME install-completions failed for \{shell}")
+    }
+  }
+  guard @fs.exists(
+    "\{fake_home}/.local/share/bash-completion/completions/svgdiff",
+  ) else {
+    fail("Missing default bash completion file")
+  }
+  guard @fs.exists("\{fake_home}/.zfunc/_svgdiff") else {
+    fail("Missing default zsh completion file")
+  }
+  guard @fs.exists("\{fake_home}/.config/fish/completions/svgdiff.fish") else {
+    fail("Missing default fish completion file")
+  }
+  println(
+    "Shell completions: options: synchronized, installation: deterministic",
+  )
+}

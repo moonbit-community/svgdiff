@@ -1,0 +1,328 @@
+----
+import {
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/crypto/sha256",
+  "moonbitlang/core/encoding/hex",
+  "moonbitlang/core/env",
+  "moonbitlang/core/json",
+  "moonbitlang/core/path",
+}
+----
+
+///|
+async fn find_repo_root() -> String {
+  let start = match @env.current_dir() {
+    Some(dir) => dir
+    None => "."
+  }
+  let mut current = @path.Path(start).resolve()
+  while true {
+    let manifest = (current / @path.Path("modules/svgdiff/moon.mod")).to_string()
+    let work = (current / @path.Path("moon.work")).to_string()
+    if @fs.exists(manifest) && @fs.exists(work) {
+      return current.to_string()
+    }
+    let parent = current.dirname()
+    if parent == current {
+      fail("Could not locate svgdiff repository root from \{start}")
+    }
+    current = parent
+  }
+  start
+}
+
+///|
+fn extract_module_version(manifest_text : String) -> String raise {
+  for line_view in manifest_text.split("\n") {
+    let line = line_view.trim_end(chars="\r")
+    if line.has_prefix("version = \"") {
+      let rest = line[11:]
+      if rest.find("\"") is Some(end_idx) {
+        return rest[:end_idx].to_owned()
+      }
+    }
+  }
+  fail("Unable to extract module version from moon.mod")
+}
+
+///|
+fn json_field(j : Json, key : String) -> Json raise {
+  match j {
+    Object(map) =>
+      match map.get(key) {
+        Some(v) => v
+        None => fail("Missing JSON field '\{key}'")
+      }
+    _ => fail("Expected JSON object when accessing '\{key}'")
+  }
+}
+
+///|
+fn json_str(j : Json, ctx : String) -> String raise {
+  match j {
+    String(s) => s
+    _ => fail("Expected JSON string for \{ctx}")
+  }
+}
+
+///|
+fn json_arr(j : Json, ctx : String) -> Array[Json] raise {
+  match j {
+    Array(a) => a
+    _ => fail("Expected JSON array for \{ctx}")
+  }
+}
+
+///|
+fn count_difference_items(report : Json) -> Int32 raise {
+  let groups = json_arr(
+    json_field(report, "difference_groups"),
+    "difference_groups",
+  )
+  let mut total = 0
+  for group in groups {
+    let items = json_arr(json_field(group, "items"), "items")
+    total += items.length()
+  }
+  total
+}
+
+///|
+fn line_count(text : String) -> Int32 {
+  let mut count = 0
+  for ch in text {
+    if ch == '\n' {
+      count += 1
+    }
+  }
+  count
+}
+
+///|
+fn has_exact_line(text : String, target : String) -> Bool {
+  for line_view in text.split("\n") {
+    if line_view.trim_end(chars="\r").to_owned() == target {
+      return true
+    }
+  }
+  false
+}
+
+///|
+fn main {
+  let root = find_repo_root()
+  let tmp = @fs.tmpdir(prefix="svgdiff-install-")
+  defer (@fs.remove(tmp, recursive=true, allow_missing=true) catch { _ => () })
+  let bindir = "\{tmp}/bin"
+  let workdir = "\{tmp}/work"
+  @fs.mkdir(workdir, recursive=true, allow_existing=true)
+  let first = @process.run(
+    "moon",
+    [
+      "run", "-q", "--target", "native", "scripts/install.mbtx", "--", "--bindir",
+      bindir,
+    ],
+    cwd=root,
+    stdout=Collect,
+    stderr=Inherit,
+  )
+  guard first.exit_code == 0 else {
+    fail("First install.mbtx failed with exit code \{first.exit_code}")
+  }
+  let first_output = first.stdout_text()
+  let installed = "\{bindir}/svgdiff"
+  guard @fs.can_execute(installed) else {
+    fail("Installed binary is not executable: \{installed}")
+  }
+  let first_hash = @hex.encode(@sha256.sum256(@fs.read_binary(installed)[:])[:])
+  let orig_path = @env.get_env_var("PATH").unwrap_or("")
+  let sep = @path.delimiter.to_string()
+  let test_path = "\{bindir}\{sep}\{orig_path}"
+  let before_svg = "\{root}/testdata/before.svg"
+  let after_svg = "\{root}/testdata/after.svg"
+
+  @env.set_env_var("PATH", test_path)
+  defer @env.set_env_var("PATH", orig_path)
+
+  let run1 = @process.run(
+    "svgdiff",
+    [before_svg, after_svg],
+    cwd=workdir,
+    stdout=Collect,
+    stderr=Collect,
+  )
+  guard run1.exit_code == 0 else {
+    fail("Installed svgdiff failed: \{run1.stderr_text()}")
+  }
+  guard run1.stderr_text().is_empty() else {
+    fail("Expected empty stderr from svgdiff, got: \{run1.stderr_text()}")
+  }
+  let report1 = @json.parse(run1.stdout_text())
+  guard json_str(json_field(report1, "schema_version"), "schema_version") ==
+    "5.0" else {
+    fail("Unexpected schema_version")
+  }
+  guard json_str(json_field(report1, "analysis_status"), "analysis_status") ==
+    "complete" else {
+    fail("Unexpected analysis_status")
+  }
+  guard count_difference_items(report1) == 1 else {
+    fail("Expected 1 difference item")
+  }
+  guard json_arr(json_field(report1, "events"), "events").length() == 1 else {
+    fail("Expected 1 event")
+  }
+  guard json_arr(json_field(report1, "limitations"), "limitations").is_empty() else {
+    fail("Expected empty limitations")
+  }
+
+  let help = @process.run(
+    "svgdiff",
+    ["--help"],
+    cwd=workdir,
+    stdout=Collect,
+    stderr=Inherit,
+  )
+  guard help.exit_code == 0 else { fail("svgdiff --help failed") }
+  guard help.stdout_text().has_prefix("Usage: svgdiff ") else {
+    fail("Unexpected --help output")
+  }
+
+  let version_res = @process.run(
+    "svgdiff",
+    ["--version"],
+    cwd=workdir,
+    stdout=Collect,
+    stderr=Inherit,
+  )
+  guard version_res.exit_code == 0 else { fail("svgdiff --version failed") }
+  let version = extract_module_version(
+    @fs.read_text("\{root}/modules/svgdiff/moon.mod"),
+  )
+  let version_text = version_res.stdout_text()
+  guard has_exact_line(version_text, "svgdiff \{version}") else {
+    fail("Missing 'svgdiff \{version}' in --version output")
+  }
+  guard has_exact_line(version_text, "schema: 5.0") else {
+    fail("Missing 'schema: 5.0' in --version output")
+  }
+
+  let agent = @process.run(
+    "svgdiff",
+    [before_svg, after_svg, "--agent-json"],
+    cwd=workdir,
+    stdout=Collect,
+    stderr=Collect,
+  )
+  guard agent.exit_code == 0 && agent.stderr_text().is_empty() else {
+    fail("svgdiff --agent-json failed")
+  }
+  let agent_text = agent.stdout_text()
+  guard line_count(agent_text) == 1 else {
+    fail("Expected single-line --agent-json output")
+  }
+  let agent_report = @json.parse(agent_text)
+  guard json_str(json_field(agent_report, "schema_version"), "schema_version") ==
+    "5.0" &&
+    count_difference_items(agent_report) == 1 else {
+    fail("Unexpected --agent-json report")
+  }
+
+  let stdin_before = @process.run(
+    "svgdiff",
+    ["-", after_svg],
+    cwd=workdir,
+    stdin=FromFile(before_svg),
+    stdout=Collect,
+    stderr=Collect,
+  )
+  guard stdin_before.exit_code == 0 && stdin_before.stderr_text().is_empty() else {
+    fail("stdin before failed")
+  }
+  let stdin_before_json = @json.parse(stdin_before.stdout_text())
+  guard json_str(
+      json_field(stdin_before_json, "schema_version"),
+      "schema_version",
+    ) ==
+    "5.0" &&
+    json_str(
+      json_field(stdin_before_json, "analysis_status"),
+      "analysis_status",
+    ) ==
+    "complete" else {
+    fail("Unexpected stdin before report")
+  }
+
+  let stdin_after = @process.run(
+    "svgdiff",
+    [before_svg, "-"],
+    cwd=workdir,
+    stdin=FromFile(after_svg),
+    stdout=Collect,
+    stderr=Collect,
+  )
+  guard stdin_after.exit_code == 0 && stdin_after.stderr_text().is_empty() else {
+    fail("stdin after failed")
+  }
+  let stdin_after_json = @json.parse(stdin_after.stdout_text())
+  guard json_str(
+      json_field(stdin_after_json, "schema_version"),
+      "schema_version",
+    ) ==
+    "5.0" &&
+    json_str(json_field(stdin_after_json, "analysis_status"), "analysis_status") ==
+    "complete" else {
+    fail("Unexpected stdin after report")
+  }
+
+  let empty_svg_path = "\{tmp}/empty.svg"
+  @fs.write_text(empty_svg_path, "<svg/>\n", create_mode=CreateOrTruncate)
+  let double_stdin = @process.run(
+    "svgdiff",
+    ["-", "-"],
+    cwd=workdir,
+    stdin=FromFile(empty_svg_path),
+    stdout=Collect,
+    stderr=Collect,
+  )
+  guard double_stdin.exit_code != 0 else {
+    fail("Installed CLI unexpectedly accepted two stdin operands")
+  }
+  guard double_stdin.stdout_text().is_empty() else {
+    fail("Expected empty stdout on double stdin error")
+  }
+  guard has_exact_line(
+    double_stdin.stderr_text(),
+    "Only one SVG input may use stdin (-)",
+  ) else {
+    fail("Unexpected double stdin stderr: \{double_stdin.stderr_text()}")
+  }
+
+  @env.set_env_var("PATH", orig_path)
+
+  let second = @process.run(
+    "moon",
+    [
+      "run", "-q", "--target", "native", "scripts/install.mbtx", "--", "--bindir",
+      bindir,
+    ],
+    cwd=root,
+    stdout=Collect,
+    stderr=Inherit,
+  )
+  guard second.exit_code == 0 else {
+    fail("Second install.mbtx failed with exit code \{second.exit_code}")
+  }
+  let second_output = second.stdout_text()
+  let second_hash = @hex.encode(
+    @sha256.sum256(@fs.read_binary(installed)[:])[:],
+  )
+  guard first_hash == second_hash else {
+    fail("Reinstall binary hash mismatch")
+  }
+  guard first_output == second_output else { fail("Reinstall output mismatch") }
+  println(
+    "Install workflow: release build: ok, PATH invocation: ok, reinstall: deterministic",
+  )
+}
