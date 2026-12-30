@@ -26,7 +26,6 @@ preferred_target = "wasm"
 description = "Deterministic visual-semantic SVG comparison with typed reports for programs and text-only agents."
 
 import {
-  "moonbitlang/async@0.22.10",
   "Milky2018/svgdiff-pixelmatch@0.1.2",
   "Milky2018/xml@0.6.1",
   "moonbitlang/x@0.5.9",
