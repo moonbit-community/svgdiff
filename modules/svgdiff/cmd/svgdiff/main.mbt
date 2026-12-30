@@ -20,8 +20,8 @@ priv suberror IoError {
 ///|
 async fn read_svg(path : String) -> String {
   if path == "-" {
-    @stdio.stdin.read_all().text() catch {
-      error => raise IoError("Failed to read stdin: \{error}")
+    @stdio.stdin.text.read_all() catch {
+      error => raise IoError("Failed to read stdin: \{Repr(error)}")
     }
   } else {
     @fs.read_file_to_string(path, encoding="utf8") catch {
@@ -60,14 +60,14 @@ fn write_file(path : String, contents : String) -> Unit raise IoError {
 
 ///|
 async fn write_stdout(contents : String) -> Unit {
-  @stdio.stdout.write(contents) catch {
-    error => raise IoError("Failed to write report: \{error}")
+  @stdio.stdout.text.write(contents) catch {
+    error => raise IoError("Failed to write report: \{Repr(error)}")
   }
 }
 
 ///|
 async fn write_error(message : String) -> Unit noraise {
-  @stdio.stderr.write(message + "\n") catch {
+  @stdio.stderr.text.write(message + "\n") catch {
     _ => ()
   }
 }
